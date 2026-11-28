@@ -87,6 +87,64 @@ async function validateAccessToken(token) {
   return response.json();
 }
 
+async function validateAppointmentAccess(token, user, roomId, role) {
+  const baseUrl = supabaseUrl.replace(/\/$/, '');
+  const headers = {
+    apikey: supabasePublishableKey,
+    Authorization: `Bearer ${token}`,
+  };
+
+  const appointmentUrl = new URL(`${baseUrl}/rest/v1/appointments`);
+  appointmentUrl.searchParams.set('select', 'id,patient_id,psychologist_id,status,mode');
+  appointmentUrl.searchParams.set('id', `eq.${roomId}`);
+
+  const appointmentResponse = await fetch(appointmentUrl, { headers });
+
+  if (!appointmentResponse.ok) {
+    throw new Error('Não foi possível validar o agendamento. Verifique as permissões do banco.');
+  }
+
+  const appointments = await appointmentResponse.json();
+  const appointment = appointments[0];
+
+  if (!appointment) {
+    throw new Error('Consulta não encontrada ou sem permissão de acesso.');
+  }
+
+  let allowed = false;
+
+  if (role === 'patient') {
+    allowed = appointment.patient_id === user.id;
+  } else {
+    const psychologistUrl = new URL(`${baseUrl}/rest/v1/psychologists`);
+    psychologistUrl.searchParams.set('select', 'id');
+    psychologistUrl.searchParams.set('user_id', `eq.${user.id}`);
+
+    const psychologistResponse = await fetch(psychologistUrl, { headers });
+
+    if (!psychologistResponse.ok) {
+      throw new Error('Não foi possível validar o perfil profissional.');
+    }
+
+    const psychologists = await psychologistResponse.json();
+    allowed = psychologists.some((psychologist) => psychologist.id === appointment.psychologist_id);
+  }
+
+  if (!allowed) {
+    throw new Error('Esta consulta não pertence à sua conta.');
+  }
+
+  if (['cancelled', 'canceled', 'completed', 'no_show'].includes(String(appointment.status || '').toLowerCase())) {
+    throw new Error('Esta consulta não está disponível para videochamada.');
+  }
+
+  if (!['online', 'video', 'videochamada', 'video_call', 'video-call'].includes(String(appointment.mode || '').toLowerCase())) {
+    throw new Error('Esta consulta não foi agendada como atendimento on-line.');
+  }
+
+  return appointment;
+}
+
 webSocketServer.on('connection', (webSocket) => {
   let authenticated = false;
   let authTimeout;
@@ -137,6 +195,8 @@ webSocketServer.on('connection', (webSocket) => {
         if (!['patient', 'psychologist'].includes(role)) {
           throw new Error('Tipo de participante inválido.');
         }
+
+        await validateAppointmentAccess(message.token, authenticatedUser, roomId, role);
 
         const participants = roomParticipants(roomId);
         const seat = role === 'patient' ? 0 : 1;
