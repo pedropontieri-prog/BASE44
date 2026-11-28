@@ -284,7 +284,10 @@ export default function VideoCall() {
     }
 
     try {
-      socket.send(JSON.stringify(payload));
+      const message = payload.kind
+        ? { roomEvent: 'signal', data: payload }
+        : payload;
+      socket.send(JSON.stringify(message));
       return true;
     } catch (error) {
       console.error('Erro ao enviar mensagem da sala:', error);
@@ -1053,6 +1056,14 @@ export default function VideoCall() {
       }
 
       try {
+        const normalizedParticipantRole = String(role || '').trim().toLowerCase();
+        const isProfessional = [
+          'psychologist',
+          'professional',
+          'profissional',
+          'psicologo',
+        ].includes(normalizedParticipantRole);
+        const participantRole = isProfessional ? 'psychologist' : 'patient';
         const { data: { session } } = await supabase.auth.getSession();
 
         if (!session?.access_token) {
