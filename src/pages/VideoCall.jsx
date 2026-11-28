@@ -39,37 +39,6 @@ const ICE_SERVERS = [
     : []),
 ];
 
-function createConnectionId(roomId) {
-  const storageKey = `vc_connId_${roomId}`;
-
-  let connId = null;
-
-  try {
-    connId = sessionStorage.getItem(storageKey);
-  } catch (_) {}
-
-  if (connId) {
-    return connId;
-  }
-
-  connId =
-    typeof crypto !== 'undefined' &&
-    crypto.randomUUID
-      ? crypto.randomUUID()
-      : `${Date.now()}-${Math.random()
-          .toString(36)
-          .slice(2)}`;
-
-  try {
-    sessionStorage.setItem(
-      storageKey,
-      connId
-    );
-  } catch (_) {}
-
-  return connId;
-}
-
 function formatMessageTime(value) {
   if (!value) {
     return '';
@@ -168,11 +137,9 @@ export default function VideoCall() {
   const pcRef =
     useRef(null);
 
-  const channelRef =
+  const socketRef =
     useRef(null);
 
-  const connectionIdRef =
-    useRef(null);
 
   const mySeatRef =
     useRef(null);
@@ -230,18 +197,15 @@ export default function VideoCall() {
    * Fecha a conexão atual.
    */
   const cleanupConnection = useCallback(() => {
-    const channel =
-      channelRef.current;
+    const socket = socketRef.current;
 
-    if (channel) {
+    if (socket) {
       try {
-        supabase.removeChannel(
-          channel
-        );
+        socket.close(1000, 'Chamada encerrada');
       } catch (_) {}
     }
 
-    channelRef.current = null;
+    socketRef.current = null;
 
     const pc =
       pcRef.current;
@@ -312,47 +276,24 @@ export default function VideoCall() {
   /*
    * Publica uma mensagem pelo canal Realtime.
    */
-  const sendRoomMessage = useCallback(
-    async (payload) => {
-      const channel =
-        channelRef.current;
+  const sendRoomMessage = useCallback((payload) => {
+    const socket = socketRef.current;
 
-      if (!channel) {
-        return false;
-      }
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      return false;
+    }
 
-      try {
-        const result =
-          await channel.send({
-            type: 'broadcast',
-            event: 'room',
-            payload,
-          });
-
-        if (
-          result &&
-          typeof result === 'object' &&
-          result !== 'ok'
-        ) {
-          /*
-           * Algumas versões retornam "ok",
-           * outras retornam objeto.
-           * Não interrompemos a chamada aqui.
-           */
-        }
-
-        return true;
-      } catch (error) {
-        console.error(
-          'Erro ao enviar mensagem da sala:',
-          error
-        );
-
-        return false;
-      }
-    },
-    []
-  );
+    try {
+      const message = payload.kind
+        ? { roomEvent: 'signal', data: payload }
+        : payload;
+      socket.send(JSON.stringify(message));
+      return true;
+    } catch (error) {
+      console.error('Erro ao enviar mensagem da sala:', error);
+      return false;
+    }
+  }, []);
 
   /*
    * Adiciona candidatos ICE pendentes.
@@ -782,7 +723,7 @@ export default function VideoCall() {
     }, [negotiate, sendRoomMessage]);
 
   /*
-   * Processa mensagens do Realtime.
+   * Processa mensagens do servidor da sala.
    */
   const handleRoomEvent =
     useCallback(
@@ -928,8 +869,7 @@ export default function VideoCall() {
     );
 
   /*
-   * Inicia câmera, microfone,
-   * canal Realtime e WebRTC.
+   * Inicia câmera, microfone, sinalização WebSocket e WebRTC.
    */
   const initializeCall =
     useCallback(async () => {
@@ -1028,14 +968,6 @@ export default function VideoCall() {
         return;
       }
 
-      const connectionId =
-        createConnectionId(
-          roomId
-        );
-
-      connectionIdRef.current =
-        connectionId;
-
       try {
         if (
           !navigator.mediaDevices ||
@@ -1124,209 +1056,90 @@ export default function VideoCall() {
       }
 
       try {
-        /*
-         * Canal privado da consulta.
-         */
-        const channel =
-          supabase.channel(
-            `video-room:${roomId}`,
-            {
-              config: {
-                private: true,
-              },
-            }
-          );
+        const normalizedParticipantRole = String(role || '').trim().toLowerCase();
+        const isProfessional = [
+          'psychologist',
+          'professional',
+          'profissional',
+          'psicologo',
+        ].includes(normalizedParticipantRole);
+        const participantRole = isProfessional ? 'psychologist' : 'patient';
+        const { data: { session } } = await supabase.auth.getSession();
 
-        channelRef.current =
-          channel;
+        if (!session?.access_token) {
+          throw new Error('Sua sessão expirou. Entre novamente para iniciar a videochamada.');
+        }
 
-        /*
-         * Eventos de presença.
-         */
-        channel.on(
-          'presence',
-          {
-            event: 'sync',
-          },
-          () => {
-            const state =
-              channel.presenceState();
+        const signalingUrl = import.meta.env.VITE_SIGNALING_URL;
 
-            const users =
-              Object.entries(
-                state
-              ).flatMap(
-                ([
-                  key,
-                  entries,
-                ]) =>
-                  entries.map(
-                    (entry) => ({
-                      ...entry,
-                      presenceKey:
-                        key,
-                    })
-                  )
-              );
+        if (!signalingUrl) {
+          throw new Error('O servidor de videochamada ainda não foi configurado.');
+        }
 
-            const currentSeat =
-              mySeatRef.current;
+        const socketUrl = new URL(signalingUrl);
+        socketUrl.searchParams.set('room', String(roomId));
+        socketUrl.searchParams.set('role', participantRole);
+        const socket = new WebSocket(socketUrl.toString());
 
-            const others =
-              users.filter(
-                (user) =>
-                  user.seat !==
-                  currentSeat
-              );
+        socketRef.current = socket;
 
-            const peer =
-              others[0] ||
-              null;
+        socket.onopen = () => {
+          socket.send(JSON.stringify({
+            type: 'auth',
+            token: session.access_token,
+            roomId: String(roomId),
+            role: participantRole,
+          }));
+        };
 
-            setPeerPresent(
-              Boolean(peer)
-            );
+        socket.onmessage = async (event) => {
+          let payload;
 
-            setPeerRole(
-              peer?.role || null
-            );
-
-            if (peer) {
-              peerSeatRef.current =
-                peer.seat;
-
-              peerRoleRef.current =
-                peer.role || null;
-
-              politeRef.current =
-                Number(
-                  currentSeat
-                ) >
-                Number(
-                  peer.seat
-                );
-
-              createPeerConnection();
-
-              if (
-                Number(
-                  currentSeat
-                ) <
-                  Number(
-                    peer.seat
-                  )
-              ) {
-                setStatus(
-                  'connecting'
-                );
-
-                negotiate();
-              }
-            } else {
-              peerSeatRef.current =
-                null;
-
-              setStatus(
-                'waiting'
-              );
-            }
+          try {
+            payload = JSON.parse(event.data);
+          } catch (_) {
+            return;
           }
-        );
 
-        /*
-         * Eventos de sinalização e chat.
-         */
-        channel.on(
-          'broadcast',
-          {
-            event: 'room',
-          },
-          async ({
-            payload,
-          }) => {
-            await handleRoomEvent(
-              payload
-            );
+          if (payload.type === 'error') {
+            setPermissionError(payload.message || 'Não foi possível entrar na sala de vídeo.');
+            setStatus('error');
+            socket.close();
+            return;
           }
-        );
 
-        const subscription =
-          await channel.subscribe(
-            async (subscribeStatus) => {
-              if (subscribeStatus !== 'SUBSCRIBED') {
-                if (['CHANNEL_ERROR', 'TIMED_OUT', 'CLOSED'].includes(subscribeStatus)) {
-                  setPermissionError(
-                    'Não foi possível autenticar a sala de vídeo. Confirme sua conexão e as permissões do canal Realtime no Supabase.'
-                  );
-                  setStatus('error');
-                }
-                return;
-              }
+          if (payload.type === 'ready') {
+            mySeatRef.current = payload.seat;
+            setMySeat(payload.seat);
+            createPeerConnection();
+            setStatus('waiting');
+            return;
+          }
 
-              /*
-               * Seat baseado no papel.
-               *
-               * 0 = paciente
-               * 1 = psicólogo
-               *
-               * Isso garante que cada sala
-               * tenha dois lugares previsíveis.
-               */
-              const normalizedParticipantRole = String(role || '')
-                .trim()
-                .toLowerCase();
+          if (payload.roomEvent) {
+            await handleRoomEvent(payload);
+          }
+        };
 
-              const isProfessional = [
-                'psychologist',
-                'professional',
-                'profissional',
-                'psicologo',
-              ].includes(normalizedParticipantRole);
+        socket.onerror = () => {
+          setPermissionError('Não foi possível conectar ao servidor de videochamada. Tente novamente.');
+          setStatus('error');
+        };
 
-              const participantRole = isProfessional
-                ? 'psychologist'
-                : 'patient';
+        socket.onclose = (event) => {
+          if (socketRef.current === socket) {
+            socketRef.current = null;
+          }
 
-              const seat = isProfessional ? 1 : 0;
-
-              mySeatRef.current =
-                seat;
-
-              setMySeat(seat);
-
-              await channel.track({
-                connectionId,
-                seat,
-                role: participantRole,
-                joinedAt:
-                  new Date().toISOString(),
-              });
-
-              createPeerConnection();
-
-              setStatus('waiting');
-            }
-          );
-
-        /*
-         * O subscribe retorna o próprio
-         * canal nas versões atuais.
-         */
-        subscriptionRefSafe(
-          subscription
-        );
+          if (!endingRef.current && ![1000, 4401, 4403].includes(event.code)) {
+            setStatus('error');
+            setPermissionError('A conexão com a sala foi encerrada. Verifique sua internet e tente novamente.');
+          }
+        };
       } catch (error) {
-        console.error(
-          'Erro ao conectar à sala Supabase:',
-          error
-        );
-
+        console.error('Erro ao conectar ao servidor de videochamada:', error);
         cleanupConnection();
-
-        setPermissionError(
-          'Não foi possível conectar à sala da consulta. Verifique sua conexão e tente novamente.'
-        );
-
+        setPermissionError(error?.message || 'Não foi possível conectar à sala da consulta.');
         setStatus('error');
       }
     }, [
@@ -1469,7 +1282,7 @@ export default function VideoCall() {
   };
 
   /*
-   * Envia mensagem pelo Realtime.
+   * Envia mensagem pelo servidor da sala.
    */
   const sendMessage = async () => {
     const text =
@@ -1479,9 +1292,7 @@ export default function VideoCall() {
       return;
     }
 
-    if (
-      !channelRef.current
-    ) {
+    if (!socketRef.current || socketRef.current.readyState !== WebSocket.OPEN) {
       return;
     }
 
@@ -1970,16 +1781,6 @@ export default function VideoCall() {
       </div>
     </div>
   );
-}
-
-function subscriptionRefSafe(subscription) {
-  /*
-   * O Supabase Realtime trabalha com o próprio
-   * objeto de canal. Esta função existe apenas
-   * para manter compatibilidade com diferentes
-   * versões do cliente.
-   */
-  return subscription;
 }
 
 function ControlButton({
