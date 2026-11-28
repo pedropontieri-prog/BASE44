@@ -1131,7 +1131,7 @@ export default function VideoCall() {
             socketRef.current = null;
           }
 
-          if (!endingRef.current && event.code !== 1000) {
+          if (!endingRef.current && ![1000, 4401, 4403].includes(event.code)) {
             setStatus('error');
             setPermissionError('A conexão com a sala foi encerrada. Verifique sua internet e tente novamente.');
           }
