@@ -125,7 +125,7 @@ webSocketServer.on('connection', (webSocket) => {
       }
 
       try {
-        await validateAccessToken(message.token);
+        const authenticatedUser = await validateAccessToken(message.token);
 
         const roomId = String(message.roomId || '').trim();
         const role = String(message.role || '').trim().toLowerCase();
@@ -149,10 +149,14 @@ webSocketServer.on('connection', (webSocket) => {
           throw new Error('Já existe um participante deste tipo nesta sala.');
         }
 
+        if ([...participants].some((participant) => participant.userId === authenticatedUser.id)) {
+          throw new Error('A mesma conta não pode ocupar os dois lugares da chamada.');
+        }
+
         webSocket.roomId = roomId;
         webSocket.role = role;
         webSocket.seat = seat;
-        webSocket.userId = null;
+        webSocket.userId = authenticatedUser.id;
         participants.add(webSocket);
         rooms.set(roomId, participants);
         authenticated = true;
